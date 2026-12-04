@@ -9,14 +9,34 @@ from flash_qla.utils import prepare_chunk_offsets
 
 
 MULTI_PROCESSOR_COUNT = torch.cuda.get_device_properties().multi_processor_count
-TARGET_NUM_CTAS = int(MULTI_PROCESSOR_COUNT * 0.7)
+
+# Relative single-wave per-CTA runtime weights for block_DV in (128, 64, 32),
+# used to minimize wave-quantized runtime without inspecting device cu_seqlens.
+_DV_WAVE_COST = (
+    (128, 3.00),
+    (64, 1.61),
+    (32, 1.00),
+)
+
+
+def _select_block_dv(num_seq_heads: int, dv: int) -> int:
+    best_dv = 128
+    best_score = float("inf")
+    for cand_dv, weight in _DV_WAVE_COST:
+        if dv % cand_dv != 0:
+            continue
+        num_ctas = num_seq_heads * (dv // cand_dv)
+        waves = tilelang.cdiv(num_ctas, MULTI_PROCESSOR_COUNT)
+        score = waves * weight
+        if score < best_score:
+            best_score = score
+            best_dv = cand_dv
+    return best_dv
 
 
 @tilelang.jit(
-    # out_idx=[-3, -2, -1],
     pass_configs={
         tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
-        # tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
     },
 )
 def tilelang_fused_chunk_gdr_fwd(
@@ -42,13 +62,15 @@ def tilelang_fused_chunk_gdr_fwd(
     is_varlen,
     is_cp,
     state_v_first,
-    block_DV=64,
+    block_DV=128,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     raw_batch_size = T.dynamic("raw_batch_size")
     block_S = chunk_size
+    half_DV = block_DV // 2
+    LOG2E = 1.4426950408889634
 
     if is_varlen:
         q_shape = (1, num_tokens, Hg, DK)
@@ -104,20 +126,31 @@ def tilelang_fused_chunk_gdr_fwd(
         h: T.Tensor(h_shape, dtype=h_dtype),
         ht: T.Tensor(ht_shape, dtype=ht_dtype),
     ):
-        with T.Kernel(T.ceildiv(DV, block_DV) * batch_size * H, threads=512) as (bbhv,):
+        # 3-warpgroup (384-thread) split-DV warp-specialized kernel for SM120:
+        #   - WG0 (tx in [0, 128)):   owns V[0 : half_DV], precomputes 1D decay
+        #                             factors and Ag = G * A * b, and runs its
+        #                             independent recurrence + output path.
+        #   - WG1 (tx in [128, 256)): owns V[half_DV : block_DV], computes
+        #                             P = Q @ K^T and Pg = scale * G * P while
+        #                             overlapping Tensor Core GEMMs with WG0's
+        #                             non-Tensor work.
+        #   - WG2 (tx in [256, 384)): 3 producer warps (2-stage async TMA loads
+        #                             of Q, K, V, A plus g, b) and 1 storer
+        #                             warp (async stores of O and optional H).
+        with T.Kernel(T.ceildiv(DV, block_DV) * batch_size * H, threads=384) as (bbhv,):
             bbh, bv = bbhv // T.ceildiv(DV, block_DV), bbhv % T.ceildiv(DV, block_DV)
             bb, bh = bbh // H, bbh % H
             bhg = bh // (H // Hg)
 
-            DV_start = bv * block_DV
-            DV_end = (bv + 1) * block_DV
+            DV0_start = bv * block_DV
+            DV0_end = DV0_start + half_DV
+            DV1_start = DV0_end
+            DV1_end = DV0_start + block_DV
 
             batch_idx = T.alloc_var("int32")
             seq_start_idx = T.alloc_var("int32")
             seq_end_idx = T.alloc_var("int32")
-            seq_split_idx = T.alloc_var("int32")
             chunk_start_idx = T.alloc_var("int32")
-            chunk_split_idx = T.alloc_var("int32")
 
             batch_idx = 0 if is_varlen else bb
             seq_start_idx = cu_seqlens[bb] if is_varlen else 0
@@ -136,338 +169,445 @@ def tilelang_fused_chunk_gdr_fwd(
             )
 
             num_iters = T.alloc_var("int32")
-            num_unmasked_iters = T.alloc_var("int32")
             num_iters = T.ceildiv(seq_end_idx - seq_start_idx, block_S)
-            num_unmasked_iters = (seq_end_idx - seq_start_idx) // block_S
 
+            # Shared memory footprint at block_DV=128 is ~98 KB (< 99 KB SM120 limit).
+            # v_shared_{0,1} are reused in-place (V -> W -> Vd), and vn_shared_{0,1}
+            # are reused per chunk (V' -> O) to eliminate separate vd_shared/o_shared.
             q_shared = T.alloc_shared((2, block_S, DK), dtype=qkva_dtype)
             k_shared = T.alloc_shared((2, block_S, DK), dtype=qkva_dtype)
-            v_shared = T.alloc_shared((2, block_S, block_DV), dtype=qkva_dtype)
+            v_shared_0 = T.alloc_shared((2, block_S, half_DV), dtype=qkva_dtype)
+            v_shared_1 = T.alloc_shared((2, block_S, half_DV), dtype=qkva_dtype)
             a_shared = T.alloc_shared((2, block_S, block_S), dtype=qkva_dtype)
             g_shared = T.alloc_shared((2, block_S), dtype=accum_dtype, scope="shared")
             b_shared = T.alloc_shared((2, block_S), dtype=accum_dtype, scope="shared")
 
-            o_shared = T.alloc_shared((block_S, block_DV), dtype=o_dtype)
-            h_shared = T.alloc_shared(
-                (block_DV, DK) if state_v_first else (DK, block_DV),
+            h_shared_0 = T.alloc_shared(
+                (half_DV, DK) if state_v_first else (DK, half_DV),
                 dtype=qkva_dtype,
             )
-            vd_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
-            vn_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
-            p_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
-            g_exp_shared = T.alloc_shared((block_S), dtype=accum_dtype, scope="shared")
-            g_rev_exp_shared = T.alloc_shared(
-                (block_S), dtype=accum_dtype, scope="shared"
+            h_shared_1 = T.alloc_shared(
+                (half_DV, DK) if state_v_first else (DK, half_DV),
+                dtype=qkva_dtype,
             )
+            vn_shared_0 = T.alloc_shared((block_S, half_DV), dtype=qkva_dtype)
+            vn_shared_1 = T.alloc_shared((block_S, half_DV), dtype=qkva_dtype)
+            p_shared = T.alloc_shared((2, block_S, block_S), dtype=qkva_dtype)
+            g_exp_shared = T.alloc_shared((2, block_S), dtype=accum_dtype, scope="shared")
+            g_inv_exp_shared = T.alloc_shared((2, block_S), dtype=accum_dtype, scope="shared")
+            g_rev_exp_shared = T.alloc_shared((2, block_S), dtype=accum_dtype, scope="shared")
 
-            h_fragment = T.alloc_fragment(
-                (block_DV, DK) if state_v_first else (DK, block_DV),
+            # Per-WG register fragments (128 threads per math WG).
+            h_frag_0 = T.alloc_fragment(
+                (half_DV, DK) if state_v_first else (DK, half_DV),
                 dtype=accum_dtype,
             )
-            o_fragment = T.alloc_fragment((block_S, block_DV), dtype=accum_dtype)
-            v_fragment = T.alloc_fragment((block_S, block_DV), dtype=accum_dtype)
-            u_fragment = T.alloc_fragment((block_S, block_DV), dtype=accum_dtype)
-            p_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
-            a_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
-            g_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
-            g_last_local = T.alloc_local((1), dtype=accum_dtype)
+            v_frag_0 = T.alloc_fragment((block_S, half_DV), dtype=accum_dtype)
+            g_frag_0 = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
+            g_last_0 = T.alloc_local((1,), dtype=accum_dtype)
+
+            h_frag_1 = T.alloc_fragment(
+                (half_DV, DK) if state_v_first else (DK, half_DV),
+                dtype=accum_dtype,
+            )
+            v_frag_1 = T.alloc_fragment((block_S, half_DV), dtype=accum_dtype)
+            o_frag_1 = T.alloc_fragment((block_S, half_DV), dtype=accum_dtype)
+            p_frag_1 = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
+            g_last_1 = T.alloc_local((1,), dtype=accum_dtype)
 
             data_is_ready = T.alloc_barrier(arrive_count=[96] * 2)
-            data_is_free = T.alloc_barrier(arrive_count=[384] * 2)
+            data_is_free = T.alloc_barrier(arrive_count=[256] * 2)
+            bar_ag_ready = T.alloc_barrier(arrive_count=[128] * 2)
+            bar_pg_ready = T.alloc_barrier(arrive_count=[128] * 2)
 
-            bar_o = T.alloc_barrier(arrive_count=128)
-            bar_0 = T.alloc_barrier(arrive_count=416)
-            bar_1 = T.alloc_barrier(arrive_count=256)
-            _bar_2 = T.alloc_barrier(arrive_count=128)
-            bar_3 = T.alloc_barrier(arrive_count=128)
-            bar_4 = T.alloc_barrier(arrive_count=128)
-            bar_5 = T.alloc_barrier(arrive_count=416)
+            bar_h0_ready = T.alloc_barrier(arrive_count=128)
+            bar_h0_free = T.alloc_barrier(arrive_count=32)
+            bar_h1_ready = T.alloc_barrier(arrive_count=128)
+            bar_h1_free = T.alloc_barrier(arrive_count=32)
+
+            bar_o0_ready = T.alloc_barrier(arrive_count=128)
+            bar_o0_free = T.alloc_barrier(arrive_count=32)
+            bar_o1_ready = T.alloc_barrier(arrive_count=128)
+            bar_o1_free = T.alloc_barrier(arrive_count=32)
 
             T.use_swizzle(10)
 
             tx = T.get_thread_binding()
 
             PRODUCER_NREG = 32
-            CONSUMER_V_NREG = 128
-            CONSUMER_S_NREG = 128
-            CONSUMER_O_NREG = 128
+            MATH_NREG = 112 if block_DV == 32 else 232
 
             if tx < 128:
-                T.set_max_nreg(CONSUMER_S_NREG, 1)
-                # BUG FIX
-                # Initialize S
+                T.set_max_nreg(MATH_NREG, 1)
+
+                # Initialize recurrent state slice S0
                 if use_initial_state:
                     if state_v_first:
-                        T.copy(
-                            h0[bb, bh, DV_start:DV_end, 0:DK],
-                            h_fragment,
-                        )
+                        T.copy(h0[bb, bh, DV0_start:DV0_end, 0:DK], h_frag_0)
                     else:
-                        T.copy(
-                            h0[bb, bh, 0:DK, DV_start:DV_end],
-                            h_fragment,
-                        )
+                        T.copy(h0[bb, bh, 0:DK, DV0_start:DV0_end], h_frag_0)
                 else:
-                    T.clear(h_fragment)
+                    T.clear(h_frag_0)
 
-                # Main Loop
                 for i_s in T.serial(num_iters):
-                    # [STAGE 0]
-                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
-                    T.barrier_arrive(bar_0)
+                    stage = i_s % 2
+                    phase = (i_s // 2) % 2
+                    left = seq_start_idx + i_s * block_S
 
-                    # [STAGE 0] 0
-                    T.barrier_wait(bar_0, i_s % 2)
-                    # S4[S] S
-                    T.copy(h_fragment, h_shared)
-                    T.barrier_arrive(bar_1)
-
-                    # [STAGE 0] 2, 3, 4
-                    T.barrier_wait(bar_1, i_s % 2)
-                    # Prevent nvcc/cicc from hoisting g_exp_shared[block_S - 1] before the loop
-                    # (TileLang mbarrier_wait lacks a "memory" clobber).
+                    T.barrier_wait(data_is_ready[stage], phase)
+                    # Prevent nvcc/cicc from hoisting read-only g_shared/b_shared loads
+                    # across mbarrier_wait (which lacks a memory clobber).
                     T.call_extern("void", "__threadfence_block")
-                    # S = g_last * S
-                    g_last_local[0] = g_exp_shared[block_S - 1]
-                    if state_v_first:
-                        for j_v, j_k in T.Parallel(block_DV, DK):
-                            h_fragment[j_v, j_k] *= g_last_local[0]
-                    else:
-                        for j_k, j_v in T.Parallel(DK, block_DV):
-                            h_fragment[j_k, j_v] *= g_last_local[0]
-                    T.barrier_arrive(bar_5)
 
-                    # [STAGE 0] 5
-                    T.barrier_wait(bar_5, i_s % 2)
-                    # S += K^T @ V'
+                    # Precompute 1D exp2 factors and Ag = lower(G) * A * b
+                    g_last_val = g_shared[stage, block_S - 1]
+                    for j_s in T.Parallel(block_S):
+                        g_val = g_shared[stage, j_s]
+                        g_exp_shared[stage, j_s] = T.exp2(g_val * LOG2E)
+                        g_inv_exp_shared[stage, j_s] = T.exp2(-g_val * LOG2E)
+                        g_rev_exp_shared[stage, j_s] = T.if_then_else(
+                            left + j_s < seq_end_idx,
+                            T.exp2((g_last_val - g_val) * LOG2E),
+                            0.0,
+                        )
+
+                    # Use 1D factored exp2(g_i - g_j) = exp2(g_i) * exp2(-g_j) when
+                    # g_last >= -80 (no FP32 overflow), with exact 2D fallback otherwise.
+                    if g_last_val >= -80.0:
+                        for j_s, j_t in T.Parallel(block_S, block_S):
+                            g_frag_0[j_s, j_t] = T.if_then_else(
+                                j_s >= j_t,
+                                g_exp_shared[stage, j_s]
+                                * g_inv_exp_shared[stage, j_t]
+                                * a_shared[stage, j_s, j_t]
+                                * b_shared[stage, j_t],
+                                0.0,
+                            )
+                    else:
+                        for j_s, j_t in T.Parallel(block_S, block_S):
+                            g_frag_0[j_s, j_t] = T.if_then_else(
+                                j_s >= j_t,
+                                T.exp2(
+                                    (g_shared[stage, j_s] - g_shared[stage, j_t])
+                                    * LOG2E
+                                )
+                                * a_shared[stage, j_s, j_t]
+                                * b_shared[stage, j_t],
+                                0.0,
+                            )
+                    T.copy(g_frag_0, a_shared[stage, :, :])
+                    T.barrier_arrive(bar_ag_ready[stage])
+
+                    # Stage S0 -> h_shared_0
+                    if store_h:
+                        T.barrier_wait(bar_h0_free, (i_s + 1) % 2)
+                    T.copy(h_frag_0, h_shared_0)
+                    if store_h:
+                        T.fence_proxy_async()
+                        T.barrier_arrive(bar_h0_ready)
+
+                    # U0 = K @ S0
                     if state_v_first:
                         T.gemm(
-                            vn_shared,
-                            k_shared[i_s % 2, :, :],
-                            h_fragment,
+                            k_shared[stage, :, :],
+                            h_shared_0,
+                            v_frag_0,
+                            transpose_B=True,
+                            clear_accum=True,
+                        )
+                    else:
+                        T.gemm(
+                            k_shared[stage, :, :],
+                            h_shared_0,
+                            v_frag_0,
+                            clear_accum=True,
+                        )
+
+                    # W0 = V0 - g * U0 -> in-place v_shared_0[stage]
+                    for j_s, j_v in T.Parallel(block_S, half_DV):
+                        v_frag_0[j_s, j_v] = (
+                            v_shared_0[stage, j_s, j_v]
+                            - g_exp_shared[stage, j_s] * v_frag_0[j_s, j_v]
+                        )
+                    T.copy(v_frag_0, v_shared_0[stage, :, :])
+
+                    # Vd0 = Ag @ W0 -> in-place v_shared_0[stage]
+                    T.gemm(
+                        a_shared[stage, :, :],
+                        v_shared_0[stage, :, :],
+                        v_frag_0,
+                        clear_accum=True,
+                    )
+                    if store_o:
+                        T.copy(v_frag_0, v_shared_0[stage, :, :])
+
+                    # V'0 = (g_last / g) * Vd0 -> vn_shared_0
+                    if store_o:
+                        T.barrier_wait(bar_o0_free, (i_s + 1) % 2)
+                    for j_s, j_v in T.Parallel(block_S, half_DV):
+                        v_frag_0[j_s, j_v] *= g_rev_exp_shared[stage, j_s]
+                    T.copy(v_frag_0, vn_shared_0)
+
+                    # S0 = g_last * S0 + K^T @ V'0
+                    g_last_0[0] = g_exp_shared[stage, block_S - 1]
+                    if state_v_first:
+                        for j_v, j_k in T.Parallel(half_DV, DK):
+                            h_frag_0[j_v, j_k] *= g_last_0[0]
+                        T.gemm(
+                            vn_shared_0,
+                            k_shared[stage, :, :],
+                            h_frag_0,
                             transpose_A=True,
                             clear_accum=False,
                         )
                     else:
+                        for j_k, j_v in T.Parallel(DK, half_DV):
+                            h_frag_0[j_k, j_v] *= g_last_0[0]
                         T.gemm(
-                            k_shared[i_s % 2, :, :],
-                            vn_shared,
-                            h_fragment,
+                            k_shared[stage, :, :],
+                            vn_shared_0,
+                            h_frag_0,
                             transpose_A=True,
                             clear_accum=False,
                         )
 
-                    T.barrier_arrive(data_is_free[i_s % 2])
+                    # O0 = scale * g * (Q @ S0) + Pg @ Vd0 -> vn_shared_0 -> storer warp
+                    if store_o:
+                        if state_v_first:
+                            T.gemm(
+                                q_shared[stage, :, :],
+                                h_shared_0,
+                                v_frag_0,
+                                transpose_B=True,
+                                clear_accum=True,
+                            )
+                        else:
+                            T.gemm(
+                                q_shared[stage, :, :],
+                                h_shared_0,
+                                v_frag_0,
+                                clear_accum=True,
+                            )
+                        for j_s, j_v in T.Parallel(block_S, half_DV):
+                            v_frag_0[j_s, j_v] *= scale * g_exp_shared[stage, j_s]
+                        T.barrier_wait(bar_pg_ready[stage], phase)
+                        T.gemm(
+                            p_shared[stage, :, :],
+                            v_shared_0[stage, :, :],
+                            v_frag_0,
+                            clear_accum=False,
+                        )
+                        T.copy(v_frag_0, vn_shared_0)
+                        T.fence_proxy_async()
+                        T.barrier_arrive(bar_o0_ready)
 
-                # Store final S
+                    T.barrier_arrive(data_is_free[stage])
+
+                # Store final state slice S0
                 if need_store_final_state:
                     if state_v_first:
                         T.copy(
-                            h_fragment,
-                            ht[raw_batch_idx, bh, DV_start:DV_end, 0:DK],
+                            h_frag_0,
+                            ht[raw_batch_idx, bh, DV0_start:DV0_end, 0:DK],
                         )
                     else:
                         T.copy(
-                            h_fragment,
-                            ht[raw_batch_idx, bh, 0:DK, DV_start:DV_end],
+                            h_frag_0,
+                            ht[raw_batch_idx, bh, 0:DK, DV0_start:DV0_end],
                         )
 
             elif tx < 256:
-                T.set_max_nreg(CONSUMER_V_NREG, 1)
+                T.set_max_nreg(MATH_NREG, 1)
 
-                # Main Loop
-                for i_s in T.serial(num_iters):
-                    # [STAGE 0]
-                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
-                    T.barrier_arrive(bar_0)
-
-                    # [STAGE 0] 0
-                    T.barrier_wait(bar_0, i_s % 2)
-                    # Precompute g, g_last/g
-                    for j_s in T.Parallel(block_S):
-                        g_exp_shared[j_s] = T.exp2(g_shared[i_s % 2, j_s] * 1.442695)
-                    for j_s in T.Parallel(block_S):
-                        g_rev_exp_shared[j_s] = T.if_then_else(
-                            seq_start_idx + i_s * block_S + j_s < seq_end_idx,
-                            T.exp2(
-                                (
-                                    g_shared[i_s % 2, block_S - 1]
-                                    - g_shared[i_s % 2, j_s]
-                                )
-                                * 1.442695
-                            ),
-                            0.0,
-                        )
-                    T.barrier_arrive(bar_1)
-
-                    # [STAGE 0] 1
-                    T.barrier_wait(bar_1, i_s % 2)
-                    # U = K @ S
+                # Initialize recurrent state slice S1
+                if use_initial_state:
                     if state_v_first:
-                        T.gemm(
-                            k_shared[i_s % 2, :, :],
-                            h_shared,
-                            u_fragment,
-                            transpose_B=True,
-                            clear_accum=True,
-                        )
+                        T.copy(h0[bb, bh, DV1_start:DV1_end, 0:DK], h_frag_1)
                     else:
-                        T.gemm(
-                            k_shared[i_s % 2, :, :],
-                            h_shared,
-                            u_fragment,
-                            clear_accum=True,
-                        )
+                        T.copy(h0[bb, bh, 0:DK, DV1_start:DV1_end], h_frag_1)
+                else:
+                    T.clear(h_frag_1)
 
-                    # [STAGE 0] 2
-                    # W = V - g * U
-                    for j_s, j_v in T.Parallel(block_S, block_DV):
-                        u_fragment[j_s, j_v] *= -g_exp_shared[j_s]
-                    for j_s, j_v in T.Parallel(block_S, block_DV):
-                        u_fragment[j_s, j_v] += v_shared[i_s % 2, j_s, j_v]
-                    # S2[V] W
-                    for j_s, j_v in T.Parallel(block_S, block_DV):
-                        v_shared[i_s % 2, j_s, j_v] = u_fragment[j_s, j_v]
-
-                    # [STAGE 0] 3
-                    T.barrier_wait(bar_3, i_s % 2)
-                    # Vd = Ag @ W
-                    T.gemm(
-                        a_shared[i_s % 2, :, :],
-                        v_shared[i_s % 2, :, :],
-                        v_fragment,
-                        clear_accum=True,
-                    )
-                    # S2[2] Vd
-                    T.copy(v_fragment, vd_shared)
-                    T.barrier_arrive(bar_4)
-
-                    # [STAGE 0] 4
-                    # V' = g_last/g Vd
-                    for j_s, j_v in T.Parallel(block_S, block_DV):
-                        v_fragment[j_s, j_v] *= g_rev_exp_shared[j_s]
-                    # S2[1] V'
-                    T.copy(v_fragment, vn_shared)
-                    T.barrier_arrive(bar_5)
-
-                    T.barrier_wait(bar_5, i_s % 2)
-
-                    T.barrier_arrive(data_is_free[i_s % 2])
-
-            elif tx < 384:
-                T.set_max_nreg(CONSUMER_O_NREG, 1)
-
-                # Main Loop
                 for i_s in T.serial(num_iters):
-                    # [STAGE 0]
-                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
-                    T.barrier_arrive(bar_0)
+                    stage = i_s % 2
+                    phase = (i_s // 2) % 2
 
-                    # [STAGE 0] 0
-                    T.barrier_wait(bar_0, i_s % 2)
-                    # P = Q K^T
-                    T.gemm(
-                        q_shared[i_s % 2, :, :],
-                        k_shared[i_s % 2, :, :],
-                        p_fragment,
-                        transpose_B=True,
-                        clear_accum=True,
-                    )
-
-                    # [STAGE 0] 1
-                    # G = Lower(diag(g) @ I @ diag(1/g))
-                    for j_s, j_t in T.Parallel(block_S, block_S):
-                        g_fragment[j_s, j_t] = (
-                            g_shared[i_s % 2, j_s] - g_shared[i_s % 2, j_t]
-                        )
-                    for j_s, j_t in T.Parallel(block_S, block_S):
-                        if j_s >= j_t:
-                            g_fragment[j_s, j_t] = T.exp2(
-                                g_fragment[j_s, j_t] * 1.442695
-                            )
-                        else:
-                            g_fragment[j_s, j_t] = 0
-                    # Ag = G * Ar * b
-                    for j_s, j_t in T.Parallel(block_S, block_S):
-                        a_fragment[j_s, j_t] = a_shared[i_s % 2, j_s, j_t]
-                    for j_s, j_t in T.Parallel(block_S, block_S):
-                        a_fragment[j_s, j_t] *= g_fragment[j_s, j_t]
-                    for j_s, j_t in T.Parallel(block_S, block_S):
-                        a_fragment[j_s, j_t] *= b_shared[i_s % 2, j_t]
-                    for j_s, j_t in T.Parallel(block_S, block_S):
-                        a_shared[i_s % 2, j_s, j_t] = a_fragment[j_s, j_t]
-
-                    # [STAGE 0] 2
-                    T.barrier_wait(bar_1, i_s % 2)
-                    # Prevent nvcc/cicc from hoisting read-only g_exp_shared loads out of the loop.
+                    T.barrier_wait(data_is_ready[stage], phase)
                     T.call_extern("void", "__threadfence_block")
-                    # O = Q @ S
-                    if state_v_first:
+
+                    # Stage S1 -> h_shared_1 in parallel with WG0 exp2/Ag
+                    if store_h:
+                        T.barrier_wait(bar_h1_free, (i_s + 1) % 2)
+                    T.copy(h_frag_1, h_shared_1)
+                    if store_h:
+                        T.fence_proxy_async()
+                        T.barrier_arrive(bar_h1_ready)
+
+                    # Tensor Core burst: P = Q @ K^T, U1 = K @ S1, O1 = Q @ S1
+                    if store_o:
                         T.gemm(
-                            q_shared[i_s % 2, :, :],
-                            h_shared,
-                            o_fragment,
+                            q_shared[stage, :, :],
+                            k_shared[stage, :, :],
+                            p_frag_1,
                             transpose_B=True,
                             clear_accum=True,
                         )
-                    else:
+                    if state_v_first:
                         T.gemm(
-                            q_shared[i_s % 2, :, :],
-                            h_shared,
-                            o_fragment,
+                            k_shared[stage, :, :],
+                            h_shared_1,
+                            v_frag_1,
+                            transpose_B=True,
                             clear_accum=True,
                         )
+                        if store_o:
+                            T.gemm(
+                                q_shared[stage, :, :],
+                                h_shared_1,
+                                o_frag_1,
+                                transpose_B=True,
+                                clear_accum=True,
+                            )
+                    else:
+                        T.gemm(
+                            k_shared[stage, :, :],
+                            h_shared_1,
+                            v_frag_1,
+                            clear_accum=True,
+                        )
+                        if store_o:
+                            T.gemm(
+                                q_shared[stage, :, :],
+                                h_shared_1,
+                                o_frag_1,
+                                clear_accum=True,
+                            )
 
-                    # [STAGE 0] 3
-                    # Pg = s * G * P
-                    for j_s, j_t in T.Parallel(block_S, block_S):
-                        p_fragment[j_s, j_t] *= scale * g_fragment[j_s, j_t]
-                    # S1[1] Pg
-                    T.copy(p_fragment, p_shared)
-                    T.barrier_arrive(bar_3)
-                    # O = s * g * O
-                    for j_s, j_v in T.Parallel(block_S, block_DV):
-                        o_fragment[j_s, j_v] *= scale * g_exp_shared[j_s]
+                    # Wait for WG0's decay vectors and Ag
+                    T.barrier_wait(bar_ag_ready[stage], phase)
+                    T.call_extern("void", "__threadfence_block")
 
-                    # [STAGE 0] 4
-                    T.barrier_wait(bar_4, i_s % 2)
-                    # O += Pg @ Vd
-                    T.gemm(p_shared, vd_shared, o_fragment, clear_accum=False)
-                    T.barrier_arrive(bar_5)
+                    # Pg = scale * lower(G) * P -> p_shared[stage]
+                    if store_o:
+                        g_last_val = g_shared[stage, block_S - 1]
+                        if g_last_val >= -80.0:
+                            for j_s, j_t in T.Parallel(block_S, block_S):
+                                p_frag_1[j_s, j_t] = T.if_then_else(
+                                    j_s >= j_t,
+                                    p_frag_1[j_s, j_t]
+                                    * scale
+                                    * g_exp_shared[stage, j_s]
+                                    * g_inv_exp_shared[stage, j_t],
+                                    0.0,
+                                )
+                        else:
+                            for j_s, j_t in T.Parallel(block_S, block_S):
+                                p_frag_1[j_s, j_t] = T.if_then_else(
+                                    j_s >= j_t,
+                                    p_frag_1[j_s, j_t]
+                                    * scale
+                                    * T.exp2(
+                                        (g_shared[stage, j_s] - g_shared[stage, j_t])
+                                        * LOG2E
+                                    ),
+                                    0.0,
+                                )
+                        T.copy(p_frag_1, p_shared[stage, :, :])
+                        T.barrier_arrive(bar_pg_ready[stage])
 
-                    # [STAGE 0] 5
-                    T.barrier_wait(bar_5, i_s % 2)
-                    # S2[S] O
-                    T.copy(o_fragment, o_shared)
+                    # W1 = V1 - g * U1 -> in-place v_shared_1[stage]
+                    for j_s, j_v in T.Parallel(block_S, half_DV):
+                        v_frag_1[j_s, j_v] = (
+                            v_shared_1[stage, j_s, j_v]
+                            - g_exp_shared[stage, j_s] * v_frag_1[j_s, j_v]
+                        )
+                    T.copy(v_frag_1, v_shared_1[stage, :, :])
 
-                    T.barrier_arrive(data_is_free[i_s % 2])
+                    # Vd1 = Ag @ W1 -> in-place v_shared_1[stage]
+                    T.gemm(
+                        a_shared[stage, :, :],
+                        v_shared_1[stage, :, :],
+                        v_frag_1,
+                        clear_accum=True,
+                    )
+                    if store_o:
+                        T.copy(v_frag_1, v_shared_1[stage, :, :])
 
-                T.barrier_arrive(bar_o)
+                    # V'1 = (g_last / g) * Vd1 -> vn_shared_1
+                    if store_o:
+                        T.barrier_wait(bar_o1_free, (i_s + 1) % 2)
+                    for j_s, j_v in T.Parallel(block_S, half_DV):
+                        v_frag_1[j_s, j_v] *= g_rev_exp_shared[stage, j_s]
+                    T.copy(v_frag_1, vn_shared_1)
+
+                    # S1 = g_last * S1 + K^T @ V'1
+                    g_last_1[0] = g_exp_shared[stage, block_S - 1]
+                    if state_v_first:
+                        for j_v, j_k in T.Parallel(half_DV, DK):
+                            h_frag_1[j_v, j_k] *= g_last_1[0]
+                        T.gemm(
+                            vn_shared_1,
+                            k_shared[stage, :, :],
+                            h_frag_1,
+                            transpose_A=True,
+                            clear_accum=False,
+                        )
+                    else:
+                        for j_k, j_v in T.Parallel(DK, half_DV):
+                            h_frag_1[j_k, j_v] *= g_last_1[0]
+                        T.gemm(
+                            k_shared[stage, :, :],
+                            vn_shared_1,
+                            h_frag_1,
+                            transpose_A=True,
+                            clear_accum=False,
+                        )
+
+                    # O1 = scale * g * O1 + Pg @ Vd1 -> vn_shared_1 -> storer warp
+                    if store_o:
+                        for j_s, j_v in T.Parallel(block_S, half_DV):
+                            o_frag_1[j_s, j_v] *= scale * g_exp_shared[stage, j_s]
+                        T.gemm(
+                            p_shared[stage, :, :],
+                            v_shared_1[stage, :, :],
+                            o_frag_1,
+                            clear_accum=False,
+                        )
+                        T.copy(o_frag_1, vn_shared_1)
+                        T.fence_proxy_async()
+                        T.barrier_arrive(bar_o1_ready)
+
+                    T.barrier_arrive(data_is_free[stage])
+
+                # Store final state slice S1
+                if need_store_final_state:
+                    if state_v_first:
+                        T.copy(
+                            h_frag_1,
+                            ht[raw_batch_idx, bh, DV1_start:DV1_end, 0:DK],
+                        )
+                    else:
+                        T.copy(
+                            h_frag_1,
+                            ht[raw_batch_idx, bh, 0:DK, DV1_start:DV1_end],
+                        )
 
             else:
                 T.set_max_nreg(PRODUCER_NREG, 0)
 
-                if tx < 384 + 32:
+                if tx < 256 + 32:
                     for i_s in T.serial(num_iters):
                         T.barrier_wait(data_is_free[i_s % 2], (i_s // 2 + 1) % 2)
                         left = seq_start_idx + i_s * block_S
                         right = left + block_S
 
-                        # Load Q
+                        # Load Q and K
                         if right <= seq_end_idx:
                             T.tma_copy(
                                 q[batch_idx, left:right, bhg, 0:DK],
                                 q_shared[i_s % 2, :, :],
                                 barrier=data_is_ready[i_s % 2],
                             )
-                        else:
-                            for j_s, j_k in T.Parallel(block_S, DK):
-                                if left + j_s < seq_end_idx:
-                                    q_shared[i_s % 2, j_s, j_k] = q[batch_idx, left + j_s, bhg, j_k]
-                                else:
-                                    q_shared[i_s % 2, j_s, j_k] = 0
-                        # Load K
-                        if right <= seq_end_idx:
                             T.tma_copy(
                                 k[batch_idx, left:right, bhg, 0:DK],
                                 k_shared[i_s % 2, :, :],
@@ -476,37 +616,53 @@ def tilelang_fused_chunk_gdr_fwd(
                         else:
                             for j_s, j_k in T.Parallel(block_S, DK):
                                 if left + j_s < seq_end_idx:
-                                    k_shared[i_s % 2, j_s, j_k] = k[batch_idx, left + j_s, bhg, j_k]
+                                    q_shared[i_s % 2, j_s, j_k] = q[
+                                        batch_idx, left + j_s, bhg, j_k
+                                    ]
+                                else:
+                                    q_shared[i_s % 2, j_s, j_k] = 0
+                            for j_s, j_k in T.Parallel(block_S, DK):
+                                if left + j_s < seq_end_idx:
+                                    k_shared[i_s % 2, j_s, j_k] = k[
+                                        batch_idx, left + j_s, bhg, j_k
+                                    ]
                                 else:
                                     k_shared[i_s % 2, j_s, j_k] = 0
 
                         T.barrier_arrive(data_is_ready[i_s % 2])
 
-                elif tx < 384 + 64:
+                elif tx < 256 + 64:
                     for i_s in T.serial(num_iters):
                         T.barrier_wait(data_is_free[i_s % 2], (i_s // 2 + 1) % 2)
                         left = seq_start_idx + i_s * block_S
                         right = left + block_S
 
-                        # Load V
+                        # Load V (split across WG0/WG1 halves) and beta
                         if right <= seq_end_idx:
                             T.tma_copy(
-                                v[batch_idx, left:right, bh, DV_start:DV_end],
-                                v_shared[i_s % 2, :, :],
+                                v[batch_idx, left:right, bh, DV0_start:DV0_end],
+                                v_shared_0[i_s % 2, :, :],
                                 barrier=data_is_ready[i_s % 2],
                             )
-                        else:
-                            for j_s, j_v in T.Parallel(block_S, block_DV):
-                                if left + j_s < seq_end_idx:
-                                    v_shared[i_s % 2, j_s, j_v] = v[batch_idx, left + j_s, bh, DV_start + j_v]
-                                else:
-                                    v_shared[i_s % 2, j_s, j_v] = 0
-
-                        # Load beta
-                        if right <= seq_end_idx:
+                            T.tma_copy(
+                                v[batch_idx, left:right, bh, DV1_start:DV1_end],
+                                v_shared_1[i_s % 2, :, :],
+                                barrier=data_is_ready[i_s % 2],
+                            )
                             for j_s in T.Parallel(block_S):
                                 b_shared[i_s % 2, j_s] = b[batch_idx, left + j_s, bh]
                         else:
+                            for j_s, j_v in T.Parallel(block_S, half_DV):
+                                if left + j_s < seq_end_idx:
+                                    v_shared_0[i_s % 2, j_s, j_v] = v[
+                                        batch_idx, left + j_s, bh, DV0_start + j_v
+                                    ]
+                                    v_shared_1[i_s % 2, j_s, j_v] = v[
+                                        batch_idx, left + j_s, bh, DV1_start + j_v
+                                    ]
+                                else:
+                                    v_shared_0[i_s % 2, j_s, j_v] = 0
+                                    v_shared_1[i_s % 2, j_s, j_v] = 0
                             for j_s in T.Parallel(block_S):
                                 if left + j_s < seq_end_idx:
                                     b_shared[i_s % 2, j_s] = b[batch_idx, left + j_s, bh]
@@ -515,129 +671,143 @@ def tilelang_fused_chunk_gdr_fwd(
 
                         T.barrier_arrive(data_is_ready[i_s % 2])
 
-                elif tx < 384 + 96:
+                elif tx < 256 + 96:
                     for i_s in T.serial(num_iters):
                         T.barrier_wait(data_is_free[i_s % 2], (i_s // 2 + 1) % 2)
                         left = seq_start_idx + i_s * block_S
                         right = left + block_S
 
-                        # Load A
+                        # Load A and gamma
                         if right <= seq_end_idx:
                             T.tma_copy(
                                 a[batch_idx, left:right, bh, 0:block_S],
                                 a_shared[i_s % 2, :, :],
                                 barrier=data_is_ready[i_s % 2],
                             )
-                        else:
-                            for j_s, j_t in T.Parallel(block_S, block_S):
-                                if left + j_s < seq_end_idx:
-                                    a_shared[i_s % 2, j_s, j_t] = a[batch_idx, left + j_s, bh, j_t]
-                                else:
-                                    a_shared[i_s % 2, j_s, j_t] = 0
-                        # Load gamma
-                        if right <= seq_end_idx:
                             for j_s in T.Parallel(block_S):
                                 g_shared[i_s % 2, j_s] = g[batch_idx, left + j_s, bh]
                         else:
+                            for j_s, j_t in T.Parallel(block_S, block_S):
+                                if left + j_s < seq_end_idx:
+                                    a_shared[i_s % 2, j_s, j_t] = a[
+                                        batch_idx, left + j_s, bh, j_t
+                                    ]
+                                else:
+                                    a_shared[i_s % 2, j_s, j_t] = 0
                             for j_s in T.Parallel(block_S):
                                 if left + j_s < seq_end_idx:
                                     g_shared[i_s % 2, j_s] = g[batch_idx, left + j_s, bh]
                                 else:
-                                    g_shared[i_s % 2, j_s] = g[batch_idx, seq_end_idx - 1, bh]
+                                    g_shared[i_s % 2, j_s] = g[
+                                        batch_idx, seq_end_idx - 1, bh
+                                    ]
 
                         T.barrier_arrive(data_is_ready[i_s % 2])
 
                 else:
-                    for i_s in T.serial(num_unmasked_iters):
-                        right = seq_start_idx + i_s * block_S
-                        left = right - block_S
+                    if store_h or store_o:
+                        for i_s in T.serial(num_iters):
+                            left = seq_start_idx + i_s * block_S
+                            right = left + block_S
 
-                        T.barrier_arrive(bar_0)
+                            # Store chunk states S1, S0 asynchronously
+                            if store_h:
+                                T.barrier_wait(bar_h1_ready, i_s % 2)
+                                if state_v_first:
+                                    T.copy(
+                                        h_shared_1,
+                                        h[
+                                            batch_idx,
+                                            chunk_start_idx + i_s,
+                                            bh,
+                                            DV1_start:DV1_end,
+                                            0:DK,
+                                        ],
+                                    )
+                                else:
+                                    T.copy(
+                                        h_shared_1,
+                                        h[
+                                            batch_idx,
+                                            chunk_start_idx + i_s,
+                                            bh,
+                                            0:DK,
+                                            DV1_start:DV1_end,
+                                        ],
+                                    )
+                                T.barrier_arrive(bar_h1_free)
 
-                        T.barrier_wait(bar_0, i_s % 2)
-                        # Store O
-                        if i_s > 0 and store_o:
-                            T.copy(
-                                o_shared,
-                                o[batch_idx, left:right, bh, DV_start:DV_end],
-                            )
-                        T.barrier_arrive(bar_5)
+                                T.barrier_wait(bar_h0_ready, i_s % 2)
+                                if state_v_first:
+                                    T.copy(
+                                        h_shared_0,
+                                        h[
+                                            batch_idx,
+                                            chunk_start_idx + i_s,
+                                            bh,
+                                            DV0_start:DV0_end,
+                                            0:DK,
+                                        ],
+                                    )
+                                else:
+                                    T.copy(
+                                        h_shared_0,
+                                        h[
+                                            batch_idx,
+                                            chunk_start_idx + i_s,
+                                            bh,
+                                            0:DK,
+                                            DV0_start:DV0_end,
+                                        ],
+                                    )
+                                T.barrier_arrive(bar_h0_free)
 
-                        T.barrier_wait(bar_1, i_s % 2)
-                        # Store S
-                        if store_h:
-                            if state_v_first:
-                                T.copy(
-                                    h_shared,
-                                    h[
+                            # Store output slices O0, O1 asynchronously
+                            if store_o:
+                                T.barrier_wait(bar_o0_ready, i_s % 2)
+                                if right <= seq_end_idx:
+                                    T.copy(
+                                        vn_shared_0,
+                                        o[batch_idx, left:right, bh, DV0_start:DV0_end],
+                                    )
+                                else:
+                                    for j_s, j_v in T.Parallel(block_S, half_DV):
+                                        if left + j_s < seq_end_idx:
+                                            o[
+                                                batch_idx,
+                                                left + j_s,
+                                                bh,
+                                                DV0_start + j_v,
+                                            ] = vn_shared_0[j_s, j_v]
+                                T.barrier_arrive(bar_o0_free)
+
+                                T.barrier_wait(bar_o1_ready, i_s % 2)
+                                if right <= seq_end_idx:
+                                    T.copy(
+                                        vn_shared_1,
+                                        o[batch_idx, left:right, bh, DV1_start:DV1_end],
+                                    )
+                                else:
+                                    for j_s, j_v in T.Parallel(block_S, half_DV):
+                                        if left + j_s < seq_end_idx:
+                                            o[
+                                                batch_idx,
+                                                left + j_s,
+                                                bh,
+                                                DV1_start + j_v,
+                                            ] = vn_shared_1[j_s, j_v]
+                                T.barrier_arrive(bar_o1_free)
+
+                        # Zero only the trailing padding of the final sequence buffer.
+                        if store_o and bb == batch_size - 1:
+                            for i_pad in T.serial(num_tokens - seq_end_idx):
+                                for j_v in T.Parallel(block_DV):
+                                    o[
                                         batch_idx,
-                                        chunk_start_idx + i_s,
+                                        seq_end_idx + i_pad,
                                         bh,
-                                        DV_start:DV_end,
-                                        0:DK,
-                                    ],
-                                )
-                            else:
-                                T.copy(
-                                    h_shared,
-                                    h[batch_idx, chunk_start_idx + i_s, bh, 0:DK, DV_start:DV_end],
-                                )
-
-                    if num_unmasked_iters < num_iters:
-                        seq_split_idx = seq_start_idx + num_unmasked_iters * block_S
-                        chunk_split_idx = chunk_start_idx + num_unmasked_iters
-                        right = seq_split_idx
-                        left = right - block_S
-
-                        T.barrier_arrive(bar_0)
-
-                        T.barrier_wait(bar_0, num_unmasked_iters % 2)
-                        # Store O
-                        if num_unmasked_iters > 0 and store_o:
-                            T.copy(
-                                o_shared,
-                                o[batch_idx, left:right, bh, DV_start:DV_end],
-                            )
-                        T.barrier_arrive(bar_5)
-
-                        T.barrier_wait(bar_1, num_unmasked_iters % 2)
-                        # Store S
-                        if store_h:
-                            if state_v_first:
-                                T.copy(
-                                    h_shared,
-                                    h[
-                                        batch_idx,
-                                        chunk_split_idx,
-                                        bh,
-                                        DV_start:DV_end,
-                                        0:DK,
-                                    ],
-                                )
-                            else:
-                                T.copy(
-                                    h_shared,
-                                    h[batch_idx, chunk_split_idx, bh, 0:DK, DV_start:DV_end],
-                                )
-
-                    seq_split_idx = seq_start_idx + (num_iters - 1) * block_S
-
-                    # Store O
-                    T.barrier_wait(bar_o, 0)
-                    if store_o and num_iters > 0:
-                        for j_s, j_v in T.Parallel(block_S, block_DV):
-                            if seq_split_idx + j_s < seq_end_idx:
-                                o[batch_idx, seq_split_idx + j_s, bh, DV_start + j_v] = \
-                                    o_shared[j_s, j_v]
-                    if store_o and bb == batch_size - 1:
-                        for i_pad in T.serial(num_tokens - seq_end_idx):
-                            for j_v in T.Parallel(block_DV):
-                                o[
-                                    batch_idx,
-                                    seq_end_idx + i_pad,
-                                    bh,
-                                    DV_start + j_v,
-                                ] = 0
+                                        DV0_start + j_v,
+                                    ] = 0
 
     return tilelang_fused_chunk_gdr_fwd_kernel
 
@@ -694,7 +864,6 @@ def fused_gdr_fwd(
     else:
         is_cp = True
 
-    # use torch.empty() 
     use_initial_state = initial_state is not None
     if initial_state is None:
         initial_state = torch.empty(
@@ -730,14 +899,13 @@ def fused_gdr_fwd(
             dtype=torch.float32,
             device=k.device,
         )
-    # Valid tokens are fully overwritten by the fused kernel.  In varlen mode
+    # Valid tokens are fully overwritten by the fused kernel. In varlen mode
     # the final sequence CTA also clears only the actual backing-buffer tail,
     # avoiding a redundant full-output memset on every forward pass.
     o = torch.empty_like(v)
 
-    
-    block_DV = 64
-    
+    block_DV = _select_block_dv(real_batch_size * H, V)
+
     tilelang_fused_chunk_gdr_fwd_kernel = tilelang_fused_chunk_gdr_fwd(
         H,
         Hg,
